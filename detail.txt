@@ -1,0 +1,790 @@
+Phase 1: Core Order Management
+Before tracking anything, build the order lifecycle.
+
+Database
+
+Orders--------------->
+
+orders
+------
+id
+customer_id
+merchant_id
+delivery_partner_id
+status
+total_amount
+created_at
+updated_at
+
+Delivery Partners
+
+delivery_partners
+-----------------
+id
+name
+phone
+status
+vehicle_type
+is_online
+
+Order Status History
+
+order_status_logs
+-----------------
+id
+order_id
+status
+created_at
+
+Status Flow
+PLACED
+ACCEPTED
+PREPARING
+READY_FOR_PICKUP
+PICKED_UP
+OUT_FOR_DELIVERY
+DELIVERED
+CANCELLED
+
+Rails Implementation:
+- Use AASM gem for state machine on Order model
+- Each transition fires an ActiveRecord callback
+- Wrap transitions in database transactions (ActiveRecord::Base.transaction)
+- Use optimistic locking (lock_version column) to prevent concurrent corruption
+- Idempotency key on orders table (VARCHAR UNIQUE) — client sends UUID, server rejects duplicates
+
+Handle:
+Status validation       → AASM guards prevent invalid transitions
+State transitions       → AASM events with before/after callbacks
+Audit logs              → OrderStatusLog created in after_transition callback
+Notifications           → Publish to Kafka topic: order.events after each transition
+
+
+
+
+Phase 2: Delivery Partner Availability
+
+Need to know who can receive orders.
+
+Store
+delivery_partners
+-----------------
+is_online
+current_order_count
+last_seen_at
+
+Partner app:
+
+POST /go_online
+POST /go_offline
+
+
+Store online partners in Redis:
+
+online_drivers
+
+Why Redis?
+
+Because querying:
+
+SELECT * FROM drivers
+WHERE online=true
+
+for 100,000 drivers is expensive.
+
+Rails Implementation:
+- POST /go_online  → UPDATE delivery_partners SET is_online=true, last_seen_at=NOW()
+                   → GEOADD drivers:geo <lng> <lat> <driver_id>
+                   → SADD online_drivers <driver_id>
+
+- POST /go_offline → UPDATE delivery_partners SET is_online=false
+                   → ZREM drivers:geo <driver_id>
+                   → SREM online_drivers <driver_id>
+
+- Heartbeat:       PATCH /heartbeat every 30 seconds from driver app
+                   → stores driver:last_seen:<id> = Time.now.to_i in Redis
+
+- Auto-offline:    Resque-Scheduler job every 5 minutes
+                   Checks last_seen_at in Redis
+                   If older than 10 minutes → force offline in MySQL + Redis
+
+
+
+
+Phase 3: GPS Location Collection
+
+Now tracking starts.
+
+Driver app sends:
+
+{
+  "driver_id": 123,
+  "latitude": 28.6139,
+  "longitude": 77.2090,
+  "accuracy": 5,
+  "speed": 30,
+  "timestamp": 1710000000
+}
+
+every:
+
+3-10 seconds
+
+Create API:
+
+POST /locations
+
+Location Table
+
+Do NOT write every GPS point forever.
+
+Create:
+
+driver_locations
+----------------
+driver_id
+latitude
+longitude
+updated_at
+
+Only latest location.
+
+Historical data goes elsewhere
+
+Rails Implementation:
+- Controller validates: accuracy < 100m, timestamp not older than 60s, lat/lng within India bounds
+- After validation: publish to Kafka topic location.updates (do NOT write to MySQL here)
+- Kafka location consumer handles MySQL upsert:
+    DriverLocation.upsert({ driver_id:, latitude:, longitude:, updated_at: },
+                           unique_by: :driver_id)
+- This keeps the HTTP response fast (< 10ms) — controller just publishes and returns 204
+- Rate limit: Rack::Attack — max 1 location update per second per driver_id
+
+
+
+
+Phase 4: Redis Geo Index
+
+This is where most beginners fail.
+
+Never search nearby drivers using SQL.
+
+Bad:
+
+SELECT *
+FROM drivers
+ORDER BY distance
+
+At scale this dies.
+
+Use Redis GEO.
+
+Store:
+
+GEOADD drivers:geo
+77.2090 28.6139 driver_123
+
+Find nearby:
+
+GEOSEARCH
+
+within:
+
+5km
+
+Result:
+
+driver_123
+driver_555
+driver_999
+
+This is how most delivery systems find nearby riders.
+
+Rails Implementation:
+- Connection pool for Redis (connection_pool gem):
+    REDIS_POOL = ConnectionPool.new(size: 10) { Redis.new(url: ENV['REDIS_URL']) }
+
+- When driver goes online:
+    REDIS_POOL.with { |r| r.geoadd('drivers:geo', lng, lat, driver_id) }
+
+- When location updates (inside Kafka consumer):
+    REDIS_POOL.with { |r| r.geoadd('drivers:geo', new_lng, new_lat, driver_id) }
+    (GEOADD automatically updates existing entry — no separate update command needed)
+
+- Find nearby drivers at assignment time:
+    results = redis.geosearch('drivers:geo',
+      'FROMLONLAT', merchant_lng, merchant_lat,
+      'BYRADIUS', 5, 'km',
+      'ASC', 'COUNT', 20,
+      'WITHCOORD', 'WITHDIST'
+    )
+
+- Also store restaurant locations in Redis GEO for reverse lookups
+
+
+
+
+Phase 5: Order Assignment Engine
+
+Customer orders food.
+
+System:
+
+Restaurant
+↓
+Find nearby drivers
+↓
+Rank drivers
+↓
+Offer order
+↓
+Driver accepts
+
+Factors:
+
+Distance
+
+Closer is better.
+
+Current workload
+0 orders > 2 orders
+Vehicle type
+
+Bike
+Cycle
+Car
+
+Acceptance rate
+
+Reliable drivers first.
+
+Rails Implementation:
+- Triggered when order transitions to ready_for_pickup
+- Runs as Resque job (queue: critical) — never block HTTP thread
+
+Scoring (0-100 points):
+  Distance:         <=1km=40, <=2km=30, <=3km=20, <=5km=10
+  Workload:         0 orders=30, 1 order=15, 2 orders=0
+  Acceptance rate:  (rate/100) * 20
+  Vehicle type:     bike=10, others=5
+
+Assignment loop:
+  1. GEOSEARCH within 5km → get candidates
+  2. Filter: is_online=true, current_order_count < max_capacity
+  3. Score and sort
+  4. Offer to top driver via ActionCable broadcast
+  5. Distributed lock in Redis (SETNX order:lock:<order_id> TTL 60s)
+     to prevent two workers assigning same order simultaneously
+  6. Wait 30 seconds for driver response
+  7. If rejected or timeout → offer to next driver
+  8. If all 5km drivers exhausted → expand to 8km → 12km
+  9. If still no driver → alert operations via admin dashboard channel
+
+
+
+
+Phase 6: WebSocket Infrastructure
+
+Polling is bad.
+
+Do NOT do:
+
+setInterval(fetchOrderStatus, 5000)
+
+Instead:
+
+WebSocket
+
+Customer subscribes:
+
+order_123
+
+Driver location changes:
+
+Driver App
+↓
+Backend
+↓
+WebSocket
+↓
+Customer App
+
+In Rails:
+
+ActionCable
+
+Rails Implementation:
+config/cable.yml:
+  production:
+    adapter: redis
+    url: <%= ENV['REDIS_URL'] %>
+    channel_prefix: delivery_production
+
+Channels:
+  OrderTrackingChannel   — customer subscribes to order_tracking_<order_id>
+  DriverOrdersChannel    — driver receives order offers on driver_orders_<driver_id>
+  AdminChannel           — admin sees live operations on admin_dashboard
+
+Authentication on WebSocket connection:
+  module ApplicationCable
+    class Connection < ActionCable::Connection::Base
+      identified_by :current_user
+      def connect
+        token = request.params[:token]
+        payload = JwtService.decode(token)
+        self.current_user = User.find(payload['user_id'])
+      rescue
+        reject_unauthorized_connection
+      end
+    end
+  end
+
+With Redis adapter, broadcasts from any Rails pod reach all connected clients.
+Nginx config must set: proxy_http_version 1.1 + Upgrade + Connection headers.
+
+
+
+
+Phase 7: Live Map Tracking
+
+Customer sees driver moving.
+
+Need:
+
+Google Maps SDK
+Mapbox
+OpenStreetMap
+
+Store:
+
+{
+  "lat": 28.61,
+  "lng": 77.20
+}
+
+Render marker.
+
+Update marker:
+
+marker.setPosition(...)
+
+Rails (Backend) Implementation:
+- Kafka location consumer runs after every GPS update
+- Finds all active orders for that driver (status: picked_up, out_for_delivery)
+- Broadcasts to each order's tracking channel:
+
+    ActionCable.server.broadcast(
+      "order_tracking_#{order.id}",
+      {
+        type:      'location_update',
+        lat:       lat,
+        lng:       lng,
+        eta_mins:  recalculated_eta,
+        timestamp: Time.now.to_i
+      }
+    )
+
+- Throttle: only broadcast if driver moved more than 10 meters since last broadcast
+  (compare against Redis: driver:last_broadcast_location:<driver_id>)
+  Prevents flooding customer with updates when driver is stationary
+
+
+
+
+Phase 8: Smooth Animation
+
+Don't jump:
+
+A
+↓
+C
+
+Animate:
+
+A
+↓
+B
+↓
+C
+
+Interpolate positions.
+
+Otherwise tracking looks broken
+
+Backend responsibility:
+- Send location updates every 3-5 seconds (not faster — client interpolates between)
+- Include bearing (direction) in each broadcast so client knows which way to face marker
+- Include speed so client can calculate realistic interpolation velocity
+- Timestamp each point so client can sync animation to wall clock
+
+Broadcast payload:
+  {
+    "lat": 28.6139,
+    "lng": 77.2090,
+    "bearing": 180.0,
+    "speed": 30.0,
+    "timestamp": 1710000000
+  }
+
+Store bearing and speed in driver_locations table and Kafka payload.
+Kafka consumer passes them through to ActionCable broadcast.
+
+
+
+
+Phase 9: Route Calculation
+
+Need routes.
+
+Driver:
+
+Current Location
+↓
+Restaurant
+↓
+Customer
+
+Use:
+
+Google Directions API
+Mapbox Directions API
+
+Get:
+
+distance
+duration
+traffic
+
+Rails Implementation:
+- Call Google Maps Directions API or Mapbox from a service object
+- Cache result in Redis to avoid hammering paid API:
+    Key: route:<origin_lat_lng>:<dest_lat_lng>
+    TTL: 60 seconds (traffic changes, don't cache too long)
+
+- Two legs:
+    Leg 1: driver_current_location → restaurant  (before pickup)
+    Leg 2: restaurant → customer_address          (always needed for ETA)
+    After pickup: only Leg 2 with driver_location as origin
+
+- Store on order: estimated_delivery_at = Time.now + total_route_duration_minutes
+- Recalculate route leg 2 on every location update while out_for_delivery
+- Publish updated route waypoints to OrderTrackingChannel so customer map re-draws path
+
+
+
+
+Phase 10: ETA Engine
+
+Calculate:
+
+Current Position
++
+Road Distance
++
+Traffic
++
+Average Speed
+
+Example:
+
+Distance: 7 km
+Traffic: Moderate
+ETA: 18 mins
+
+Recalculate every location update.
+
+Rails Implementation:
+- EtaCalculatorService called inside Kafka location consumer
+
+Before pickup (driver_assigned status):
+  eta = max(prep_time_remaining, time_driver_to_restaurant)
+      + directions_api(restaurant, customer).duration_in_traffic
+      + 3 min buffer
+
+After pickup (out_for_delivery):
+  eta = directions_api(driver_location, customer).duration_in_traffic
+      + 3 min buffer
+
+Cache ETA in Redis:
+  Key: eta:<order_id>   TTL: 30 seconds
+
+Only broadcast ETA update to customer if value changed by more than 1 minute
+(prevents spammy micro-updates):
+
+  cached_eta = redis.get("eta:#{order.id}").to_i
+  if (new_eta - cached_eta).abs > 1
+    ActionCable.server.broadcast("order_tracking_#{order.id}",
+      { type: 'eta_update', eta_minutes: new_eta })
+    redis.setex("eta:#{order.id}", 30, new_eta)
+  end
+
+
+
+
+Phase 11: Notification System
+
+Events:
+
+Order Accepted
+Driver Assigned
+Picked Up
+Delivered
+
+Publish:
+
+Kafka
+
+Consume:
+
+Notification Service
+
+Send:
+
+Push Notification
+SMS
+WhatsApp
+Email
+
+Rails Implementation:
+Kafka topic: notification.events
+Producer called in Order AASM after_transition callbacks:
+
+  KafkaProducerService.publish(
+    topic: 'notification.events',
+    key: order.customer_id,
+    payload: {
+      user_id:  order.customer_id,
+      template: 'driver_assigned',
+      data:     { driver_name:, driver_phone:, eta_minutes: },
+      channels: ['push', 'sms']
+    }
+  )
+
+Notification Kafka Consumer:
+  - Reads notification.events
+  - Checks user's notification preferences (stored in MySQL)
+  - Dispatches:
+      push   → FCM (fcm gem) using device_tokens from MySQL
+      sms    → Twilio REST API
+      email  → SendGrid / Postmark
+      whatsapp → Twilio WhatsApp API
+  - Saves to notifications table for in-app inbox
+
+Retry logic: resque-retry gem — exponential backoff if FCM/Twilio fails
+Dead letter: After 5 retries, move to failed_notifications table for manual review
+
+
+
+
+Phase 12: Historical Tracking
+
+Need to answer:
+
+Where was driver yesterday?
+
+Store GPS trail.
+
+Table:
+
+location_history
+----------------
+driver_id
+latitude
+longitude
+recorded_at
+
+Retention:
+
+30-90 days
+
+Rails Implementation:
+Do NOT insert into location_history on every GPS point — too slow at scale.
+
+Buffering strategy:
+  - Kafka location consumer pushes each point to Redis list:
+      RPUSH location:buffer:<driver_id> <json_payload>
+  - Resque-Scheduler job every 30 seconds:
+      Reads all buffers, bulk inserts into MySQL:
+      LocationHistory.insert_all(records)  # single query per driver batch
+
+MySQL table optimization:
+  - Partition by RANGE on UNIX_TIMESTAMP(recorded_at) — monthly partitions
+  - This makes deleting old data instant (DROP PARTITION vs DELETE millions of rows)
+  - Index on (driver_id, recorded_at) for trip replay queries
+
+Retention cleanup (Resque-Scheduler, runs 1st of every month):
+  ALTER TABLE location_history DROP PARTITION p<old_month>
+
+Trip replay (admin feature):
+  GET /admin/trips/:order_id/replay
+  → SELECT lat, lng, recorded_at FROM location_history
+    WHERE order_id = ? ORDER BY recorded_at ASC
+
+
+
+
+Phase 13: Fraud Detection
+
+Drivers fake GPS.
+
+Check:
+
+Impossible Speed
+Delhi
+↓
+30 sec
+↓
+Mumbai
+
+Reject.
+
+GPS Mocking
+
+Detect mock location apps.
+
+Accuracy
+
+Ignore:
+
+accuracy > 100m
+Teleporting
+
+Reject sudden jumps.
+
+Rails Implementation:
+Runs inside Kafka location consumer BEFORE updating Redis or MySQL:
+
+class GpsFraudDetector
+  MAX_SPEED_KMH  = 200
+  MAX_ACCURACY_M = 100
+
+  def analyze(new_loc, prev_loc, driver_id)
+    signals = []
+
+    if prev_loc
+      dist_km    = haversine(prev_loc, new_loc)
+      hours      = (new_loc[:ts] - prev_loc[:ts]) / 3600.0
+      speed_kmh  = dist_km / hours if hours > 0
+      signals << :impossible_speed if speed_kmh && speed_kmh > MAX_SPEED_KMH
+    end
+
+    signals << :low_accuracy      if new_loc[:accuracy] > MAX_ACCURACY_M
+    signals << :suspected_mock    if new_loc[:accuracy] == 0.0
+    signals << :out_of_bounds     unless valid_india_bounds?(new_loc)
+
+    if signals.any?
+      KafkaProducerService.publish(topic: 'fraud.events',
+        key: driver_id,
+        payload: { driver_id:, signals:, severity: severity(signals) })
+    end
+
+    signals
+  end
+end
+
+Fraud Kafka Consumer actions by severity:
+  LOW:      Log to fraud_signals table, increment driver's fraud_score counter
+  MEDIUM:   Alert admin via AdminChannel WebSocket broadcast
+  HIGH:     Suspend driver (is_active=false), cancel active order, notify operations
+  CRITICAL: Block all pending payouts, ban account
+
+
+
+
+Phase 14: Scalability
+
+At 1 million updates/hour:
+
+Don't do:
+
+GPS Update
+↓
+Database Write
+
+Database dies.
+
+Use:
+
+GPS Update
+↓
+Kafka
+↓
+Location Service
+↓
+Redis
+
+Rails Implementation — Full Kafka Pipeline for Location:
+
+Mobile App
+↓  POST /locations (validates + publishes in < 10ms)
+Kafka topic: location.updates (20 partitions, partitioned by driver_id)
+↓
+Location Consumer (20 worker processes, one per partition)
+↓
+├─ GEOADD drivers:geo (Redis)              ← for assignment queries
+├─ HSET driver:location:<id> (Redis)       ← for WebSocket broadcasts
+├─ DriverLocation.upsert (MySQL)           ← latest location only
+├─ RPUSH location:buffer:<id> (Redis)      ← batch for history
+└─ ActionCable broadcast → customer app    ← real-time tracking
+
+Separate batch job (every 30s):
+  LocationHistory.insert_all(buffered_points)
+
+MySQL never sees individual GPS writes during peak.
+Redis absorbs the full throughput.
+Kafka decouples the API from all processing.
+
+Kafka consumer lag:
+  Check lag with kafka-consumer-groups.sh tool during development
+  Add more consumer processes if lag grows during load testing
+
+
+
+
+Phase 15: Real Production Architecture
+
+Mobile Apps
+        |
+API Gateway (Nginx)
+        |
+------------------------
+| Order Service        |
+| Driver Service       |
+| Location Service     |
+| Assignment Service   |
+| ETA Service          |
+| Notification Service |
+------------------------
+        |
+      Kafka (3 brokers, replication-factor=3)
+      Topics: location.updates | order.events | notification.events
+              payment.events   | fraud.events
+        |
+------------------------
+| Redis               |  ← GEO index, locks, ETA cache, sessions
+| MySQL               |  ← all persistent data
+------------------------
+        |
+WebSocket (ActionCable + Redis adapter)
+
+Rails-specific stack:
+  App server:    Puma (multi-threaded)
+  Background:    Resque workers + Resque-Scheduler (scheduled/recurring jobs)
+  Consumers:     Kafka consumer processes (ruby-kafka gem, run via Foreman)
+  Queues:        critical | default | mailers (Resque queue names)
+
+Resque-Scheduler config (config/resque_schedule.yml):
+  auto_offline_drivers:
+    cron: "*/5 * * * *"
+    class: AutoOfflineDriversJob
+    queue: critical
+
+  batch_location_history:
+    every: "30s"
+    class: BatchLocationHistoryJob
+    queue: default
+
+  prune_location_history:
+    cron: "0 2 1 * *"
+    class: PruneLocationHistoryJob
+    queue: default
