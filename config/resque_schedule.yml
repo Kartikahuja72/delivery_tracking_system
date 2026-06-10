@@ -1,0 +1,5 @@
+auto_offline_drivers:
+  cron: "*/5 * * * *"
+  class: AutoOfflineDriversJob
+  queue: driver_availability
+  description: "Force-offline drivers whose heartbeat TTL has expired (missed > 10 min)"

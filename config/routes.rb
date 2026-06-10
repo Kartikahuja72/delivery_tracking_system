@@ -12,4 +12,10 @@ Rails.application.routes.draw do
       delete :cancel
     end
   end
+
+  scope :driver do
+    post   "go_online",  to: "driver#go_online"
+    post   "go_offline", to: "driver#go_offline"
+    patch  "heartbeat",  to: "driver#heartbeat"
+  end
 end

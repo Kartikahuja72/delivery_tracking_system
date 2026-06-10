@@ -1,6 +1,7 @@
 class DeliveryPartner < ApplicationRecord
   belongs_to :user
   has_many   :orders, dependent: :restrict_with_error
+  has_one    :driver_location, dependent: :destroy
 
   VEHICLE_TYPES = %w[bike bicycle car scooter].freeze
 
