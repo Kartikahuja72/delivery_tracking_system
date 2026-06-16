@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.0].define(version: 2024_01_02_000001) do
+ActiveRecord::Schema[8.0].define(version: 2024_01_03_000001) do
   create_table "customers", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "user_id", null: false
     t.string "first_name", null: false
@@ -56,6 +56,20 @@ ActiveRecord::Schema[8.0].define(version: 2024_01_02_000001) do
     t.datetime "updated_at", null: false
     t.index ["captured_at"], name: "index_driver_locations_on_captured_at"
     t.index ["delivery_partner_id"], name: "index_driver_locations_on_delivery_partner_id", unique: true
+  end
+
+  create_table "location_histories", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "delivery_partner_id", null: false
+    t.decimal "latitude", precision: 10, scale: 7, null: false
+    t.decimal "longitude", precision: 10, scale: 7, null: false
+    t.float "bearing"
+    t.float "speed_kmh"
+    t.integer "accuracy_meters"
+    t.datetime "captured_at", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["delivery_partner_id", "captured_at"], name: "idx_on_delivery_partner_id_captured_at_2398ec9285"
+    t.index ["delivery_partner_id"], name: "index_location_histories_on_delivery_partner_id"
   end
 
   create_table "merchants", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -162,6 +176,7 @@ ActiveRecord::Schema[8.0].define(version: 2024_01_02_000001) do
   add_foreign_key "customers", "users"
   add_foreign_key "delivery_partners", "users"
   add_foreign_key "driver_locations", "delivery_partners"
+  add_foreign_key "location_histories", "delivery_partners"
   add_foreign_key "merchants", "users"
   add_foreign_key "order_items", "orders"
   add_foreign_key "order_status_logs", "orders"

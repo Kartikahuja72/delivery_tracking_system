@@ -19,7 +19,8 @@ Rails.application.routes.draw do
     patch  "heartbeat",  to: "driver#heartbeat"
   end
 
-  post "/locations", to: "locations#create"
+  post "/locations",       to: "locations#create"
+  get  "/drivers/nearby",  to: "drivers#nearby"
 
   mount ActionCable.server => "/cable"
 end

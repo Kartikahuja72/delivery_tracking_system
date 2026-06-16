@@ -3,3 +3,9 @@ auto_offline_drivers:
   class: AutoOfflineDriversJob
   queue: driver_availability
   description: "Force-offline drivers whose heartbeat TTL has expired (missed > 10 min)"
+
+flush_location_history:
+  cron: "*/30 * * * * *"
+  class: FlushLocationHistoryJob
+  queue: location_history
+  description: "Drain location:buffer Redis lists and bulk-insert into location_histories table"
