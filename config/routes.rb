@@ -18,4 +18,8 @@ Rails.application.routes.draw do
     post   "go_offline", to: "driver#go_offline"
     patch  "heartbeat",  to: "driver#heartbeat"
   end
+
+  post "/locations", to: "locations#create"
+
+  mount ActionCable.server => "/cable"
 end

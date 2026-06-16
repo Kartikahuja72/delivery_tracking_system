@@ -27,6 +27,7 @@ gem "karafka"
 
 # API
 gem "rack-cors"
+gem "rack-attack"
 gem "active_model_serializers"
 
 # Phone validation
